@@ -1,0 +1,89 @@
+name: Build and Release
+
+# A push to main and a version tag both update the snapshot release, from the commit that was pushed.
+# A tag also publishes the versioned release, under the tag it was pushed for.
+on:
+  push:
+    branches:
+      - main
+    # Version tags start with a digit; the "snapshot" tag must not build a release of its own.
+    tags:
+      - '[0-9]*'
+
+# A newer snapshot supersedes an older one; a tagged run is never cancelled by a push to main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_type == 'tag' && github.ref_name || 'snapshot' }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+permissions: {}
+
+jobs:
+  build-and-release:
+    name: Build and Release
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: 17
+          distribution: 'temurin'
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Install Android SDK 34
+        run: |
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Build release jar
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ./gradlew wrapperJar -Prelease "-Pversion=$TAG"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/release"
+          mv "build/libs/wrapper-$TAG.jar" "$GITHUB_WORKSPACE/artifacts/release/"
+
+      - name: Build snapshot jar
+        run: |
+          ./gradlew wrapperJar -PbuildCommit=${{ github.sha }}
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/snapshot"
+          mv "build/libs/wrapper-snapshot.jar" "$GITHUB_WORKSPACE/artifacts/snapshot/"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        if: github.ref_type == 'tag'
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/release/*.jar
+
+      - name: Point snapshot tag at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/git/ref/tags/snapshot" > /dev/null 2>&1; then
+            gh api --method PATCH "repos/${{ github.repository }}/git/refs/tags/snapshot" \
+              -f sha="${{ github.sha }}" -F force=true
+          fi
+
+      - name: Publish or update snapshot release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: snapshot
+          target_commitish: ${{ github.sha }}
+          name: Snapshot
+          prerelease: true
+          body: |
+            The newest build (`${{ github.sha }}`), replaced on every push.
+
+            The artifact is `wrapper-snapshot.jar` and prints `snapshot+<commit>` on startup.
+          files: |
+            artifacts/snapshot/*.jar

@@ -1,0 +1,16 @@
+.gradle/
+build/
+**/build/
+out/
+.idea/
+*.iml
+*.ipr
+*.iws
+*.apk
+*.dex
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+*.so
+local.properties
+.DS_Store
+res/wrapper.properties

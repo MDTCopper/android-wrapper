@@ -1,0 +1,235 @@
+apply plugin: 'java-library'
+apply plugin: 'maven-publish'
+
+// Version resolution follows MDTCopper/loader: -Prelease or an explicit release version produces a
+// release build; anything else produces a snapshot stamped with the git commit (or custom).
+
+def declaredVersion = property('buildVersion')
+
+def requested = project.findProperty('version')?.toString()?.trim()
+if (requested == '' || requested == 'unspecified')
+    requested = null
+
+def commitIn = { String value ->
+    if (value ==~ /(?i)[0-9a-f]{7,40}/)
+        return value
+    def resolved = value =~ /(?i)(?:^|-)([0-9a-f]{7,40})-\d+$/
+    return resolved.find() ? resolved.group(1) : null
+}
+def namedCommit = requested == null ? null : commitIn(requested)
+
+def snapshotRequested = requested == null
+        || requested.equalsIgnoreCase('snapshot')
+        || requested.toLowerCase().endsWith('-snapshot')
+        || namedCommit != null
+
+def release = project.hasProperty('release') || !snapshotRequested
+def wrapperVersion = release ? (requested ?: declaredVersion) : (requested ?: 'snapshot')
+
+def runtimeVersion = release ? wrapperVersion : declaredVersion
+if (!(runtimeVersion ==~ /\d+(\.\d+)*([-+][0-9A-Za-z.\-]+)?/))
+    runtimeVersion = declaredVersion
+
+def gitQuery = { List<String> args ->
+    def out = new ByteArrayOutputStream()
+    try {
+        def execOps = project.services.get(org.gradle.process.ExecOperations)
+        def result = execOps.exec { spec ->
+            spec.commandLine(['git'] + args)
+            spec.workingDir = rootProject.projectDir
+            spec.standardOutput = out
+            spec.errorOutput = new ByteArrayOutputStream()
+            spec.ignoreExitValue = true
+        }
+        return result.exitValue == 0 ? out.toString('UTF-8').trim() : null
+    } catch (Throwable ignored) {
+        return null
+    }
+}
+
+def commit = ''
+def custom = false
+if (!release) {
+    def known = [project.findProperty('buildCommit')?.toString()?.trim(), namedCommit,
+            System.getenv('GIT_COMMIT')?.trim(), System.getenv('GITHUB_SHA')?.trim()].find { it }
+    if (known != null) {
+        commit = known.take(7)
+    } else {
+        def head = gitQuery(['rev-parse', '--verify', '--short', 'HEAD'])
+        if (head != null) {
+            def onRemote = gitQuery(['branch', '--remotes', '--contains', 'HEAD'])
+            def changes = gitQuery(['status', '--porcelain'])
+            if (onRemote != null && !onRemote.isEmpty() && changes != null && changes.isEmpty())
+                commit = head
+            else
+                custom = true
+        } else {
+            custom = true
+        }
+    }
+}
+
+logger.lifecycle("android-wrapper ${wrapperVersion} (" + (release ? 'release' : 'snapshot')
+        + (custom ? ', custom' : commit ? ", ${commit}" : '') + ')')
+
+group = 'com.github.MDTCopper'
+version = wrapperVersion
+
+def minAndroidApi = Integer.parseInt(property('minAndroidApi').toString())
+def javaVersion = Integer.parseInt(property('javaVersion').toString())
+
+java {
+    sourceCompatibility = JavaVersion.toVersion(javaVersion)
+    targetCompatibility = JavaVersion.toVersion(javaVersion)
+}
+
+repositories {
+    mavenLocal()
+    google()
+    mavenCentral()
+}
+
+sourceSets {
+    main {
+        java.srcDirs = ["src"]
+        resources.srcDirs = ["res"]
+    }
+}
+
+ext {
+    sdkRoot = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+    isWindows = System.getProperty("os.name").toLowerCase().contains("windows")
+    platformRoot = sdkRoot ? new File("$sdkRoot/platforms/")
+            .listFiles()?.sort()?.reverse()?.find { f -> new File(f, "android.jar").exists() }
+            : null
+}
+
+dependencies {
+    implementation 'com.android.tools.smali:smali-dexlib2:3.0.10'
+    if (platformRoot != null) {
+        compileOnly files(new File(platformRoot, "android.jar"))
+    } else {
+        throw new GradleException("No valid Android SDK found. Set ANDROID_HOME or ANDROID_SDK_ROOT.")
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:deprecation']
+}
+
+def stampVersion = runtimeVersion
+def stampSnapshot = !release
+def stampCommit = commit
+def stampCustom = custom
+
+tasks.register('writeVersion') {
+    def rootDir = project.projectDir
+
+    doLast {
+        def pfile = new File(rootDir, 'res/wrapper.properties')
+        pfile.parentFile.mkdirs()
+        def props = new Properties()
+        def write = true
+
+        def values = [version: stampVersion]
+        if (stampSnapshot) values.snapshot = 'true'
+        if (stampCustom) values.custom = 'true'
+        else if (stampCommit) values.commit = stampCommit
+
+        if (pfile.exists()) {
+            props.load(new FileInputStream(pfile))
+            def same = props.size() == values.size()
+            values.each { key, value -> if (props[key] != value) same = false }
+            if (same)
+                write = false
+        }
+
+        if (write) {
+            props.clear()
+            values.each { key, value -> props[key] = value }
+            pfile.withWriter('UTF-8') { w ->
+                props.store(w, 'Autogenerated file. Do not modify.')
+            }
+        }
+    }
+}
+
+processResources.dependsOn(writeVersion)
+
+jar {
+    archiveBaseName = 'wrapper-jvm'
+}
+
+tasks.register('dexJar') {
+    dependsOn jar
+
+    def projectDir = project.projectDir
+    def projectVersion = project.version
+
+    doLast {
+        def buildRoot = sdkRoot ? new File("$sdkRoot/build-tools/")
+                .listFiles()?.sort()?.reverse()?.find { f -> new File(f, "lib/d8.jar").exists() }
+                : null
+        if (buildRoot == null)
+            throw new GradleException('No valid Android build-tools (lib/d8.jar) found.')
+
+        def libsDir = new File(projectDir, 'build/libs')
+        def inputJar = new File(libsDir, "wrapper-jvm-${projectVersion}.jar")
+        def dexOut = new File(libsDir, 'wrapper-dex.jar')
+        dexOut.delete()
+
+        def javaCmd = isWindows ? 'java.exe' : 'java'
+        def d8Cp = new File(buildRoot, 'lib/d8.jar').absolutePath
+        def androidJar = new File(platformRoot, 'android.jar').absolutePath
+
+        def cmd = [
+                javaCmd, '-cp', d8Cp, 'com.android.tools.r8.D8',
+                '--lib', androidJar,
+                '--min-api', String.valueOf(minAndroidApi),
+                '--output', dexOut.absolutePath,
+                inputJar.absolutePath
+        ]
+        configurations.runtimeClasspath.files.each { dep ->
+            cmd.add(dep.absolutePath)
+        }
+        def proc = new ProcessBuilder(cmd).directory(libsDir).redirectErrorStream(true).start()
+        proc.inputStream.eachLine { line -> logger.lifecycle(line) }
+        int code = proc.waitFor()
+        if (code != 0)
+            throw new GradleException("d8 failed with exit code ${code}")
+    }
+}
+
+tasks.register('wrapperJar', Jar) {
+    dependsOn dexJar
+    dependsOn jar
+
+    archiveBaseName = 'wrapper'
+    archiveVersion = project.version.toString()
+
+    def projectVersion = project.version
+    def libsDir = file('build/libs')
+
+    from({ zipTree(new File(libsDir, 'wrapper-dex.jar')) })
+    from({ zipTree(new File(libsDir, "wrapper-jvm-${projectVersion}.jar")) }) {
+        include 'wrapper.properties'
+        include 'META-INF/**'
+    }
+
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.register('sourcesJar', Jar) {
+    from sourceSets.main.allJava
+    archiveClassifier.set('sources')
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            artifact sourcesJar
+        }
+    }
+}
