@@ -1,6 +1,6 @@
 # Keep stack traces and class/method names readable in wrapper_log.txt and crash diagnosis.
 -dontobfuscate
--keepattributes SourceFile,LineNumberTable,Exceptions,InnerClasses,Signature
+-keepattributes SourceFile,LineNumberTable,Exceptions,InnerClasses,EnclosingMethod,Signature
 
 # Host reflection entrypoints (CopperComponentFactory / Wrapper.kt)
 -keep public class copper.wrapper.Wrapper {
