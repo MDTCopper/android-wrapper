@@ -105,7 +105,13 @@ ext {
 }
 
 dependencies {
-    implementation 'com.android.tools.smali:smali-dexlib2:3.0.10'
+    implementation('com.android.tools.smali:smali-dexlib2:3.0.10') {
+        exclude group: 'org.checkerframework', module: 'checker-qual'
+        exclude group: 'com.google.code.findbugs', module: 'jsr305'
+        exclude group: 'com.google.errorprone', module: 'error_prone_annotations'
+        exclude group: 'com.google.j2objc', module: 'j2objc-annotations'
+        exclude group: 'com.google.guava', module: 'listenablefuture'
+    }
     if (platformRoot != null) {
         compileOnly files(new File(platformRoot, "android.jar"))
     } else {
@@ -183,10 +189,14 @@ tasks.register('dexJar') {
         def d8Cp = new File(buildRoot, 'lib/d8.jar').absolutePath
         def androidJar = new File(platformRoot, 'android.jar').absolutePath
 
+        def proguardConf = new File(projectDir, 'proguard-rules.pro')
+
         def cmd = [
-                javaCmd, '-cp', d8Cp, 'com.android.tools.r8.D8',
+                javaCmd, '-cp', d8Cp, 'com.android.tools.r8.R8',
+                '--release',
                 '--lib', androidJar,
                 '--min-api', String.valueOf(minAndroidApi),
+                '--pg-conf', proguardConf.absolutePath,
                 '--output', dexOut.absolutePath,
                 inputJar.absolutePath
         ]
@@ -197,7 +207,7 @@ tasks.register('dexJar') {
         proc.inputStream.eachLine { line -> logger.lifecycle(line) }
         int code = proc.waitFor()
         if (code != 0)
-            throw new GradleException("d8 failed with exit code ${code}")
+            throw new GradleException("r8 failed with exit code ${code}")
     }
 }
 
