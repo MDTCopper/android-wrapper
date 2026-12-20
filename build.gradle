@@ -221,7 +221,9 @@ tasks.register('wrapperJar', Jar) {
     def projectVersion = project.version
     def libsDir = file('build/libs')
 
-    from({ zipTree(new File(libsDir, 'wrapper-dex.jar')) })
+    from({ zipTree(new File(libsDir, 'wrapper-dex.jar')) }) {
+        include 'classes*.dex'
+    }
     from({ zipTree(new File(libsDir, "wrapper-jvm-${projectVersion}.jar")) }) {
         include 'wrapper.properties'
         include 'META-INF/**'
